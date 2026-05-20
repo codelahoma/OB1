@@ -24,18 +24,10 @@
  *   DISCORD_APPLICATION_ID ................... for follow-up webhook URL
  */
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const OPENROUTER_API_KEY = Deno.env.get("OPENROUTER_API_KEY")!;
-const DISCORD_PUBLIC_KEY = Deno.env.get("DISCORD_PUBLIC_KEY")!;
-const DISCORD_APPLICATION_ID = Deno.env.get("DISCORD_APPLICATION_ID")!;
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
 const DISCORD_API = "https://discord.com/api/v10";
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
 // ── Discord interaction types & response types ──────────────────────────────
 
@@ -43,12 +35,24 @@ const INTERACTION_PING = 1;
 const INTERACTION_APPLICATION_COMMAND = 2;
 
 const RESPONSE_PONG = 1;
+const RESPONSE_CHANNEL_MESSAGE = 4;
 const RESPONSE_DEFERRED_CHANNEL_MESSAGE = 5;
 
 const COMMAND_TYPE_CHAT_INPUT = 1;   // /capture
 const COMMAND_TYPE_MESSAGE = 3;      // right-click → Apps → Capture
 
 const EPHEMERAL_FLAG = 1 << 6;       // 64 — message visible only to invoker
+
+// ── Lazy env / client (so tests can import without all env present) ─────────
+
+let _supabase: SupabaseClient | null = null;
+function getSupabase(): SupabaseClient {
+  if (_supabase) return _supabase;
+  const url = Deno.env.get("SUPABASE_URL") ?? "";
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  _supabase = createClient(url, key);
+  return _supabase;
+}
 
 // ── Signature verification (Ed25519) ────────────────────────────────────────
 
@@ -63,10 +67,12 @@ async function verifyDiscordSignature(
   timestamp: string,
 ): Promise<boolean> {
   if (!signatureHex || !timestamp) return false;
+  const publicKeyHex = Deno.env.get("DISCORD_PUBLIC_KEY") ?? "";
+  if (!publicKeyHex) return false;
   try {
     const publicKey = await crypto.subtle.importKey(
       "raw",
-      hexToArrayBuffer(DISCORD_PUBLIC_KEY),
+      hexToArrayBuffer(publicKeyHex),
       { name: "Ed25519" },
       false,
       ["verify"],
@@ -99,7 +105,7 @@ async function getEmbedding(text: string): Promise<number[]> {
   const r = await fetch(`${OPENROUTER_BASE}/embeddings`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      Authorization: `Bearer ${Deno.env.get("OPENROUTER_API_KEY") ?? ""}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -115,7 +121,7 @@ async function extractMetadata(text: string): Promise<Record<string, unknown>> {
   const r = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      Authorization: `Bearer ${Deno.env.get("OPENROUTER_API_KEY") ?? ""}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -155,7 +161,8 @@ async function sendFollowup(
   interactionToken: string,
   content: string,
 ): Promise<void> {
-  const url = `${DISCORD_API}/webhooks/${DISCORD_APPLICATION_ID}/${interactionToken}/messages/@original`;
+  const applicationId = Deno.env.get("DISCORD_APPLICATION_ID") ?? "";
+  const url = `${DISCORD_API}/webhooks/${applicationId}/${interactionToken}/messages/@original`;
   const r = await fetch(url, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -188,6 +195,8 @@ async function captureAndConfirm(ctx: CaptureContext): Promise<void> {
     await sendFollowup(ctx.interactionToken, "Nothing to capture (empty message).");
     return;
   }
+
+  const supabase = getSupabase();
 
   // Dedupe: if a user fires the same message-command twice on the same Discord
   // message, we'd otherwise insert it twice. Source message ID is only present
@@ -329,7 +338,11 @@ function buildContext(body: InteractionBody): CaptureContext | null {
 
 // ── HTTP entrypoint ─────────────────────────────────────────────────────────
 
-Deno.serve(async (req: Request): Promise<Response> => {
+/**
+ * Exported so the test harness can drive the handler without binding a port.
+ * `Deno.serve(handleInteraction)` below wires it up for the live edge function.
+ */
+export async function handleInteraction(req: Request): Promise<Response> {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
@@ -356,13 +369,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   if (body.type !== INTERACTION_APPLICATION_COMMAND) {
-    return json({ type: RESPONSE_PONG }); // ignore other types gracefully
+    // Discord accepts a generic channel-message response for unsupported types.
+    // Returning PONG (1) here is invalid — PONG is only for PING requests.
+    return json({
+      type: RESPONSE_CHANNEL_MESSAGE,
+      data: { content: "Unsupported interaction type.", flags: EPHEMERAL_FLAG },
+    });
   }
 
   const ctx = buildContext(body);
   if (!ctx) {
     return json({
-      type: 4,
+      type: RESPONSE_CHANNEL_MESSAGE,
       data: { content: "Unknown command.", flags: EPHEMERAL_FLAG },
     });
   }
@@ -385,11 +403,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
     type: RESPONSE_DEFERRED_CHANNEL_MESSAGE,
     data: { flags: EPHEMERAL_FLAG },
   });
-});
+}
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+// Only bind a port when run as the entrypoint, not when imported by tests.
+if (import.meta.main) {
+  Deno.serve(handleInteraction);
 }
